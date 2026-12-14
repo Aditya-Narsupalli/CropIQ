@@ -1,13 +1,20 @@
 import os
+from pathlib import Path
 from dotenv import load_dotenv
 from functools import lru_cache
 
-# Load environment variables from .env file
+# Load environment variables from CWD .env or backend/.env
 load_dotenv()
+load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
 class Settings:
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "YOUR_GEMINI_API_KEY_NOT_SET")
     GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "YOUR_GROQ_API_KEY_NOT_SET")
+
+    # Primary chat model - Flash Lite avoids the 30s+ reasoning latency of
+    # gemini-flash-latest while keeping tool calling and multilingual support.
+    GEMINI_CHAT_MODEL: str = os.getenv("GEMINI_CHAT_MODEL", "models/gemini-flash-lite-latest")
+    GROQ_MODEL: str = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 
     # Secondary/fallback chat model, tried when the primary model
     # (chat_agent.ChatAgent.gemini_model_name) is rate-limited or its daily

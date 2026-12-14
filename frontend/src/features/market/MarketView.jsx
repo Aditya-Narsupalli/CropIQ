@@ -1,4 +1,4 @@
-﻿import React, { useEffect, useState, useRef } from "react";
+import React, { useEffect, useState, useRef } from "react";
 import { useLanguage } from "../../context/LanguageContext";
 import { getMarketPricesApi, getMarketTrendsApi } from "../../services/api";
 import {
@@ -155,29 +155,24 @@ const MarketView = () => {
   };
 
   const sortMarketData = () => {
-    const newDirection = sortDirection === "asc" ? "desc" : "asc";
-    setSortDirection(newDirection);
-
-    const sortedData = [...marketData].sort((a, b) => {
-      const priceA = a.price_per_quintal || a.price_per_tonne || 0;
-      const priceB = b.price_per_quintal || b.price_per_tonne || 0;
-
-      return newDirection === "asc" ? priceA - priceB : priceB - priceA;
-    });
-
-    setMarketData(sortedData);
+    setSortDirection((prev) => (prev === "asc" ? "desc" : "asc"));
   };
 
-  const filteredMarketData = marketData.filter((item) =>
-    item.crop.toLowerCase().includes(filterValue.toLowerCase())
-  );
+  const getItemPrice = (item) => item.price_per_quintal || item.price_per_tonne || 0;
+
+  const filteredMarketData = marketData
+    .filter((item) => item.crop.toLowerCase().includes(filterValue.toLowerCase()))
+    .sort((a, b) =>
+      sortDirection === "asc"
+        ? getItemPrice(a) - getItemPrice(b)
+        : getItemPrice(b) - getItemPrice(a)
+    );
 
   // Short display names for the chart ("Bajra(Pearl Millet/Cumbu)" -> "Bajra")
   const shortCropName = (name) => name.split("(")[0].split("/")[0].trim();
   const pricedChartData = filteredMarketData
     .filter((item) => item.price_per_quintal)
-    .map((item) => ({ ...item, label: shortCropName(item.crop) }))
-    .sort((a, b) => b.price_per_quintal - a.price_per_quintal);
+    .map((item) => ({ ...item, label: shortCropName(item.crop) }));
   const unpricedCrops = filteredMarketData.filter((item) => !item.price_per_quintal).map((item) => item.crop);
 
   const indexOfLastItem = currentPage * itemsPerPage;
@@ -391,6 +386,7 @@ const MarketView = () => {
                       high-priced ones (e.g. copra). */}
                   <ResponsiveContainer width="100%" height={Math.max(160, pricedChartData.length * 26 + 30)}>
                     <BarChart
+                      key={sortDirection}
                       data={pricedChartData}
                       layout="vertical"
                       margin={{ top: 5, right: 60, left: 5, bottom: 5 }}

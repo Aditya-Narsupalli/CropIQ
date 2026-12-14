@@ -9,6 +9,7 @@ import json
 import asyncio
 import re
 import time
+import httpx
 
 from app.core.config import get_settings
 from app.core.multi_agent import Agent, AgentType, Message, coordinator, context_protocol
@@ -253,10 +254,15 @@ class ChatAgent(Agent):
         )
 
         # Fallback model used if the primary model is transiently overloaded
-        # or has hit its daily quota. Configurable via GEMINI_FALLBACK_MODEL
-        # so a better-quota model can be swapped in without a code change -
-        # see config.py for guidance on picking one.
-        self.fallback_model_name = settings.GEMINI_FALLBACK_MODEL
+        # or has hit its daily quota. If GEMINI_FALLBACK_MODEL matches the
+        # primary model, switch to a distinct fast model so fallback actually
+        # hits a separate quota pool.
+        self.gemini_model_name = settings.GEMINI_CHAT_MODEL
+        self.fallback_model_name = (
+            settings.GEMINI_FALLBACK_MODEL
+            if settings.GEMINI_FALLBACK_MODEL != self.gemini_model_name
+            else "models/gemini-3.5-flash-lite"
+        )
 
         # Optional third tier: a much-higher-daily-quota safety net (e.g. an
         # open Gemma model), only ever tried if both the primary and
@@ -266,12 +272,18 @@ class ChatAgent(Agent):
     def _init_ai_models(self):
         """Initialize the AI models for chat"""
         self.gemini_client = None
-        self.gemini_model_name = 'models/gemini-flash-latest'
+        self.gemini_model_name = settings.GEMINI_CHAT_MODEL
+        self.groq_api_key = (
+            settings.GROQ_API_KEY
+            if settings.GROQ_API_KEY and settings.GROQ_API_KEY != "YOUR_GROQ_API_KEY_NOT_SET"
+            else None
+        )
+        self.groq_model_name = settings.GROQ_MODEL
         if not genai:
             logger.warning("google-genai is unavailable; chat will use fallback responses")
             return
 
-        # Gemini setup - using only Gemini as requested
+        # Gemini primary setup
         if settings.GEMINI_API_KEY and settings.GEMINI_API_KEY != "YOUR_GEMINI_API_KEY_NOT_SET":
             try:
                 self.gemini_client = genai.Client(api_key=settings.GEMINI_API_KEY)
@@ -361,11 +373,14 @@ class ChatAgent(Agent):
 
             tool_log: List[Dict[str, Any]] = []
             model_ok = False
+            model_label = "Gemini"
             suggestions: List[str] = []
             if self.gemini_client:
+                self._last_provider = "Gemini"
                 response, tool_log, model_ok = await self._chat_with_gemini(
                     model_input, chat_history, user_ctx, language=language
                 )
+                model_label = getattr(self, "_last_provider", "Gemini")
                 if model_ok:
                     response, suggestions = _split_followups(response)
                 data_text = " ".join(
@@ -379,7 +394,7 @@ class ChatAgent(Agent):
             else:
                 response = self._fallback_response(user_message, not_configured=True)
 
-            source_info = self._build_source_info(rag_sources, tool_log, model_ok)
+            source_info = self._build_source_info(rag_sources, tool_log, model_ok, model_label=model_label)
 
             # Store what the user actually typed, not the model input with
             # reference blocks - and only real answers, not error text.
@@ -430,16 +445,23 @@ class ChatAgent(Agent):
         """
         if not self.kcc_index:
             return None
+        # Skip vector lookup for trivial greetings / short acknowledgements.
+        normalized = re.sub(r"[^a-z\s]", "", user_message.lower()).strip()
+        if normalized in {"hi", "hello", "hey", "namaste", "thanks", "thank you", "ok", "okay", "bye"}:
+            return None
         try:
-            results = await asyncio.to_thread(
-                self.kcc_index.query,
-                data=user_message,
-                top_k=3,
-                include_metadata=True,
-                include_data=True,
+            results = await asyncio.wait_for(
+                asyncio.to_thread(
+                    self.kcc_index.query,
+                    data=user_message,
+                    top_k=3,
+                    include_metadata=True,
+                    include_data=True,
+                ),
+                timeout=3.0,
             )
         except Exception as e:
-            logger.warning(f"KCC archive lookup failed, skipping: {e}")
+            logger.warning(f"KCC archive lookup failed or timed out, skipping: {e}")
             return None
 
         # Score threshold is a rough starting point, not a tuned value -
@@ -483,11 +505,12 @@ class ChatAgent(Agent):
         rag_sources: List[Dict[str, Any]],
         tool_log: List[Dict[str, Any]],
         model_ok: bool,
+        model_label: str = "Gemini",
     ) -> Optional[Dict[str, Any]]:
         """Decide what provenance label the UI shows under the answer.
 
         Priority: RAG (KCC archive had relevant matches) -> live data the
-        tools actually fetched -> Gemini (with web citations, if it searched).
+        tools actually fetched -> model provider (with web citations, if searched).
         No label at all if the model never answered (error/fallback text
         isn't "from" anything)."""
         if not model_ok:
@@ -504,7 +527,7 @@ class ChatAgent(Agent):
                     providers.append(provider)
 
         if rag_sources:
-            extra = providers or (["Gemini"] if web else [])
+            extra = providers or ([model_label] if web else [])
             return {
                 "type": "rag",
                 "label": " + ".join(["From RAG"] + extra),
@@ -513,7 +536,7 @@ class ChatAgent(Agent):
             }
         if providers:
             return {"type": "live_data", "label": "From " + " + ".join(providers), "citations": [], "web": web}
-        return {"type": "gemini", "label": "From Gemini", "citations": [], "web": web}
+        return {"type": model_label.lower(), "label": f"From {model_label}", "citations": [], "web": web}
 
     async def _run_tool(self, call, user_ctx: Dict[str, Any]) -> Dict[str, Any]:
         """Execute one function call requested by the model."""
@@ -657,17 +680,29 @@ class ChatAgent(Agent):
                         logger.error(f"chat_assistant {model_name} all {max_retries} attempts failed: {e}")
             raise last_exc
 
+        async def _try_groq_fallback(gemini_err: Exception) -> Tuple[str, List[Dict[str, Any]], bool]:
+            """Last-resort fallback to Groq when all Gemini tiers fail."""
+            if not self.groq_api_key:
+                return self._fallback_response(user_message, error=str(gemini_err)), [], False
+            try:
+                text = await self._chat_with_groq(system_instruction, chat_history, user_message)
+                self._last_provider = "Groq"
+                return text, [], True
+            except Exception as groq_err:
+                logger.error(f"chat_assistant Groq fallback also failed: {groq_err}")
+                return self._fallback_response(user_message, error=str(groq_err)), [], False
+
         try:
-            # Only 2 attempts (1 retry) on the primary - with two more
-            # independently-quota'd tiers below to fall through to,
-            # hammering the same possibly-overloaded model just adds latency.
+            # Only 2 attempts (1 retry) on the primary - with fallback tiers
+            # below to fall through to, hammering the same possibly-overloaded
+            # model just adds latency.
             return await _send_with_retries(self.gemini_model_name, max_retries=2)
         except Exception as e1:
             category = _classify_error(str(e1))
             logger.warning(f"chat_assistant primary model failed: {e1} (category={category})")
             if category not in ("quota_exhausted", "rate_limited"):
-                logger.error(f"chat_assistant non-retryable error: {e1}")
-                return self._fallback_response(user_message, error=str(e1)), [], False
+                logger.error(f"chat_assistant non-retryable Gemini error: {e1}")
+                return await _try_groq_fallback(e1)
 
             try:
                 return await _send_with_retries(self.fallback_model_name, max_retries=1)
@@ -675,8 +710,8 @@ class ChatAgent(Agent):
                 category2 = _classify_error(str(e2))
                 logger.warning(f"chat_assistant fallback model failed: {e2} (category={category2})")
                 if not self.safety_net_model_name or category2 not in ("quota_exhausted", "rate_limited"):
-                    logger.error(f"chat_assistant fallback model also failed: {e2}")
-                    return self._fallback_response(user_message, error=str(e2)), [], False
+                    logger.error(f"chat_assistant Gemini fallback model also failed: {e2}")
+                    return await _try_groq_fallback(e2)
 
                 try:
                     # Third tier - a separate, much-higher-daily-quota model.
@@ -685,7 +720,42 @@ class ChatAgent(Agent):
                     return await _send_with_retries(self.safety_net_model_name, max_retries=1, allow_tools=False)
                 except Exception as e3:
                     logger.error(f"chat_assistant safety-net model also failed: {e3}")
-                    return self._fallback_response(user_message, error=str(e3)), [], False
+                    return await _try_groq_fallback(e3)
+
+    async def _chat_with_groq(
+        self,
+        system_instruction: str,
+        chat_history: List[Dict[str, Any]],
+        user_message: str,
+    ) -> str:
+        """Call Groq's OpenAI-compatible chat completions endpoint as a
+        last-resort fallback when Gemini is unavailable or rate-limited."""
+        messages = [{"role": "system", "content": system_instruction}]
+        for m in chat_history:
+            role = "user" if m["role"] == "user" else "assistant"
+            messages.append({"role": role, "content": m["content"]})
+        messages.append({"role": "user", "content": user_message})
+
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {self.groq_api_key}"},
+                json={
+                    "model": self.groq_model_name,
+                    "messages": messages,
+                    "temperature": 0.3,
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+
+        content = (
+            data.get("choices", [{}])[0]
+            .get("message", {})
+            .get("content", "")
+            .strip()
+        )
+        return content or "(No response)"
 
     def _fallback_response(self, user_message: str, error: Optional[str] = None, not_configured: bool = False) -> str:
         """Plain, honest message when the AI service can't be reached.

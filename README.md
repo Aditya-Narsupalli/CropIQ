@@ -165,39 +165,65 @@ flowchart TD
 
 ## ⚡ Setup & Installation
 
-### Clone 
- 
+### 1. Clone the repository
 ```bash
 git clone https://github.com/Aditya-Narsupalli/CropIQ.git
+cd CropIQ
 ```
 
-Before running the project, create `.env` files in the `backend` and `frontend` directories using the provided `.env.example` files.
+### 2. Configure environment variables
 
-### Backend (`backend/.env`)
-
+Create `backend/.env` (see `backend/.env.example`):
 ```env
+# Required
 GEMINI_API_KEY=your_gemini_api_key
 OPENWEATHER_API_KEY=your_openweather_api_key
+
+# Optional (recommended for persistent market snapshots, KCC RAG chat, and cron)
+UPSTASH_REDIS_REST_URL=your_upstash_redis_rest_url
+UPSTASH_REDIS_REST_TOKEN=your_upstash_redis_rest_token
+UPSTASH_VECTOR_REST_URL=your_upstash_vector_rest_url
+UPSTASH_VECTOR_REST_TOKEN=your_upstash_vector_rest_token
+CRON_SECRET=your_cron_secret
+GEMINI_FALLBACK_MODEL=models/gemini-flash-lite-latest
+# GEMINI_SAFETY_NET_MODEL=
+# GOOGLE_APPLICATION_CREDENTIALS=./google-credentials.json
 ```
 
-### Frontend (`frontend/.env`)
-
+Create `frontend/.env` (see `frontend/.env.example`):
 ```env
 VITE_API_URL=http://localhost:8000
 ```
 
-### Backend
-```bash
+### 3. Start the Backend (FastAPI)
+
+**Windows (PowerShell / CMD):**
+```powershell
 cd backend
 python -m venv venv
-source venv/bin/activate  # or venv\Scripts\activate on Windows
+.\venv\Scripts\activate
 pip install -r requirements.txt
-uvicorn app.main:app --reload
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-### Frontend
+**macOS / Linux:**
+```bash
+cd backend
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+Backend API runs at `http://127.0.0.1:8000` (Swagger docs at `http://127.0.0.1:8000/docs`).
+
+### 4. Start the Frontend (React + Vite)
+
+Open a new terminal in the project root:
 ```bash
 cd frontend
 npm install
 npm run dev
 ```
+
+Frontend runs at `http://localhost:5173`.

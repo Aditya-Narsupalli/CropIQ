@@ -47,6 +47,10 @@ _DASHBOARD_CACHE_TIME: Dict[str, float] = {}
 _CACHE_TTL_TODAY = 15 * 60      # today's prices can still update - refresh every 15 min
 _CACHE_TTL_PAST = 24 * 60 * 60  # past dates are final - cache for a day
 _cache_locks: Dict[str, asyncio.Lock] = {}
+_FALLBACK_CACHE: Optional[List[Dict[str, Any]]] = None
+_FALLBACK_CACHE_TIME: float = 0.0
+_LIVE_COOLDOWN_UNTIL: float = 0.0
+_fallback_lock = asyncio.Lock()
 
 # Default payload mirrors what agmarknet.gov.in's own frontend sends for
 # the "All India / all commodities" marketwise price & arrival view.
@@ -173,12 +177,33 @@ class AgmarknetAPI:
             return mapped
 
     async def get_all(self, target_date: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Fetch and map every commodity in the given day's dashboard (today by default)."""
-        try:
-            return await self._fetch_dashboard(target_date)
-        except Exception as e:
-            logger.error(f"Error fetching Agmarknet dashboard: {e}")
-            return []
+        """Fetch and map every commodity in the given day's dashboard (today by default).
+        Falls back to the latest recorded snapshot when the live Agmarknet
+        endpoint is unavailable or gated (e.g. CAPTCHA/4xx/5xx)."""
+        global _LIVE_COOLDOWN_UNTIL
+        if time.time() >= _LIVE_COOLDOWN_UNTIL:
+            try:
+                records = await self._fetch_dashboard(target_date)
+                if records:
+                    return records
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code == 400:
+                    # Agmarknet added a CAPTCHA gate on dashboard-data; avoid hammering
+                    # a guaranteed-failing endpoint on every request.
+                    _LIVE_COOLDOWN_UNTIL = time.time() + _CACHE_TTL_TODAY
+                    logger.warning(
+                        "Agmarknet dashboard returned 400 (%s); falling back to saved snapshots for %.0fm.",
+                        e.response.text[:200],
+                        _CACHE_TTL_TODAY / 60,
+                    )
+                else:
+                    logger.error(f"Error fetching Agmarknet dashboard: {e}")
+            except Exception as e:
+                logger.error(f"Error fetching Agmarknet dashboard: {e}")
+
+        if target_date is None:
+            return await _get_cached_snapshot_fallback()
+        return []
 
     async def get_prices(
         self,
@@ -353,6 +378,73 @@ async def get_latest_snapshot() -> Optional[Dict[str, Any]]:
         return None
     latest_date = max(log.keys())
     return {"date": latest_date, "prices": log[latest_date]}
+
+
+async def _build_snapshot_fallback_records() -> List[Dict[str, Any]]:
+    """Build market-price records from the latest recorded snapshot log when
+    Agmarknet's live endpoint is unavailable."""
+    log = await _load_snapshot_log()
+    if not log:
+        return []
+
+    dates = sorted(log.keys(), reverse=True)
+    latest_date = dates[0]
+    latest_prices = log[latest_date] or {}
+    if not latest_prices:
+        return []
+
+    from app.services.yield_economics import FALLBACK_PRICE
+
+    records: List[Dict[str, Any]] = []
+    for idx, crop in enumerate(sorted(latest_prices.keys())):
+        price_today = _to_float(latest_prices[crop])
+        if price_today is None:
+            continue
+
+        price_1d_ago = None
+        for prev_date in dates[1:]:
+            prev_val = _to_float((log[prev_date] or {}).get(crop))
+            if prev_val is not None:
+                price_1d_ago = prev_val
+                break
+
+        pct = _pct_change(price_today, price_1d_ago)
+        trend = "up" if pct is not None and pct > 0 else ("down" if pct is not None and pct < 0 else None)
+        fallback_entry = FALLBACK_PRICE.get(crop)
+        msp_price = float(fallback_entry[0]) if fallback_entry and fallback_entry[1] == "MSP" else None
+
+        records.append({
+            "id": idx,
+            "crop": crop,
+            "commodity_group": None,
+            "price_per_quintal": price_today,
+            "price_1d_ago": price_1d_ago,
+            "msp_price": msp_price,
+            "arrival_metric_tonnes": None,
+            "trend": trend,
+            "price_change_pct": pct,
+            "location": "All India (Agmarknet Snapshot)",
+            "date": latest_date,
+            "source": "Agmarknet (Last Saved Snapshot)",
+        })
+    return records
+
+
+async def _get_cached_snapshot_fallback() -> List[Dict[str, Any]]:
+    """Return cached snapshot-derived records, refreshing from storage at most
+    once per _CACHE_TTL_TODAY."""
+    global _FALLBACK_CACHE, _FALLBACK_CACHE_TIME
+    if _FALLBACK_CACHE is not None and (time.time() - _FALLBACK_CACHE_TIME) < _CACHE_TTL_TODAY:
+        return _FALLBACK_CACHE
+
+    async with _fallback_lock:
+        if _FALLBACK_CACHE is not None and (time.time() - _FALLBACK_CACHE_TIME) < _CACHE_TTL_TODAY:
+            return _FALLBACK_CACHE
+        records = await _build_snapshot_fallback_records()
+        if records:
+            _FALLBACK_CACHE = records
+            _FALLBACK_CACHE_TIME = time.time()
+        return records
 
 
 async def get_local_price_history(commodity: str, days: int = 30) -> List[Dict[str, Any]]:

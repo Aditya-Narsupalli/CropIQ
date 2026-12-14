@@ -114,7 +114,7 @@ async def get_market_prices(commodity: str) -> Dict[str, Any]:
             "price_per_quintal": f"₹{live['price_per_quintal']:,.0f}",
             "date": live.get("date"),
             "scope": "all-India average across reporting mandis (not a specific local mandi)",
-            "source": "Agmarknet (live)",
+            "source": live.get("source") or "Agmarknet (live)",
         }
         if live.get("price_change_pct") is not None:
             result["change_vs_previous_day"] = f"{live['price_change_pct']:+.1f}%"
