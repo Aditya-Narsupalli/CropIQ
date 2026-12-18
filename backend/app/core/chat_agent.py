@@ -364,7 +364,7 @@ class ChatAgent(Agent):
             model_input = user_message
             rag_sources: List[Dict[str, Any]] = []
             try:
-                kcc_result = await self._get_kcc_reference_context(user_message)
+                kcc_result = await self._get_kcc_reference_context(user_message, language=language)
                 if kcc_result:
                     kcc_block, rag_sources = kcc_result
                     model_input = f"{kcc_block}\n\n{user_message}"
@@ -426,7 +426,58 @@ class ChatAgent(Agent):
         # this would use the streaming capabilities of Gemini
         return await self.handle_chat(message)
 
-    async def _get_kcc_reference_context(self, user_message: str) -> Optional[Tuple[str, List[Dict[str, Any]]]]:
+    async def _translate_query_for_kcc(self, user_message: str, language: str = "en") -> str:
+        """Translate non-English / non-ASCII farming queries into concise English
+        before querying Upstash Vector (whose index uses English embeddings).
+        Prefers Groq to save Gemini quota, with Gemini fallback if needed."""
+        if language == "en" and user_message.isascii():
+            return user_message
+
+        prompt = (
+            "Translate the Indian farming question (which may be in an Indian language or "
+            "Romanized Hinglish/Marathish/etc.) into a concise English search query. "
+            "Output ONLY the English translation."
+        )
+        if self.groq_api_key:
+            try:
+                translated = await self._call_groq(
+                    [
+                        {"role": "system", "content": prompt},
+                        {"role": "user", "content": user_message},
+                    ],
+                    temperature=0.0,
+                    timeout=4.0,
+                )
+                if translated and translated != "(No response)":
+                    return translated
+            except Exception as e:
+                logger.warning(f"Groq KCC query translation failed: {e}")
+
+        if self.gemini_client:
+            try:
+                resp = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self.gemini_client.models.generate_content,
+                        model=self.gemini_model_name,
+                        contents=user_message,
+                        config=types.GenerateContentConfig(
+                            system_instruction=prompt,
+                            temperature=0.0,
+                        ),
+                    ),
+                    timeout=4.0,
+                )
+                translated = (resp.text or "").strip()
+                if translated:
+                    return translated
+            except Exception as e:
+                logger.warning(f"Gemini KCC query translation failed: {e}")
+
+        return user_message
+
+    async def _get_kcc_reference_context(
+        self, user_message: str, language: str = "en"
+    ) -> Optional[Tuple[str, List[Dict[str, Any]]]]:
         """Retrieve similar past Kisan Call Centre expert Q&A pairs from
         Upstash Vector, for background grounding on farming-advice questions.
 
@@ -449,11 +500,12 @@ class ChatAgent(Agent):
         normalized = re.sub(r"[^a-z\s]", "", user_message.lower()).strip()
         if normalized in {"hi", "hello", "hey", "namaste", "thanks", "thank you", "ok", "okay", "bye"}:
             return None
+        query_text = await self._translate_query_for_kcc(user_message, language=language)
         try:
             results = await asyncio.wait_for(
                 asyncio.to_thread(
                     self.kcc_index.query,
-                    data=user_message,
+                    data=query_text,
                     top_k=3,
                     include_metadata=True,
                     include_data=True,
@@ -722,28 +774,21 @@ class ChatAgent(Agent):
                     logger.error(f"chat_assistant safety-net model also failed: {e3}")
                     return await _try_groq_fallback(e3)
 
-    async def _chat_with_groq(
+    async def _call_groq(
         self,
-        system_instruction: str,
-        chat_history: List[Dict[str, Any]],
-        user_message: str,
+        messages: List[Dict[str, str]],
+        temperature: float = 0.3,
+        timeout: float = 20.0,
     ) -> str:
-        """Call Groq's OpenAI-compatible chat completions endpoint as a
-        last-resort fallback when Gemini is unavailable or rate-limited."""
-        messages = [{"role": "system", "content": system_instruction}]
-        for m in chat_history:
-            role = "user" if m["role"] == "user" else "assistant"
-            messages.append({"role": role, "content": m["content"]})
-        messages.append({"role": "user", "content": user_message})
-
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        """Send a chat completion request to Groq's OpenAI-compatible endpoint."""
+        async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(
                 "https://api.groq.com/openai/v1/chat/completions",
                 headers={"Authorization": f"Bearer {self.groq_api_key}"},
                 json={
                     "model": self.groq_model_name,
                     "messages": messages,
-                    "temperature": 0.3,
+                    "temperature": temperature,
                 },
             )
             resp.raise_for_status()
@@ -756,6 +801,20 @@ class ChatAgent(Agent):
             .strip()
         )
         return content or "(No response)"
+
+    async def _chat_with_groq(
+        self,
+        system_instruction: str,
+        chat_history: List[Dict[str, Any]],
+        user_message: str,
+    ) -> str:
+        """Call Groq as a last-resort fallback when Gemini is unavailable or rate-limited."""
+        messages = [{"role": "system", "content": system_instruction}]
+        for m in chat_history:
+            role = "user" if m["role"] == "user" else "assistant"
+            messages.append({"role": role, "content": m["content"]})
+        messages.append({"role": "user", "content": user_message})
+        return await self._call_groq(messages, temperature=0.3, timeout=20.0)
 
     def _fallback_response(self, user_message: str, error: Optional[str] = None, not_configured: bool = False) -> str:
         """Plain, honest message when the AI service can't be reached.
